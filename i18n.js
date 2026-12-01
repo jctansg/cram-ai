@@ -2753,7 +2753,13 @@ const STR = {
 
 const dict = STR[LANG] || STR.en;
 
-// Translate a key, substituting {name}-style placeholders from `vars`.
+/**
+ * Translate a key, substituting {name}-style placeholders from `vars`.
+ * * Falls back to English for missing keys, then to the key itself.
+ * * @param {string} key - i18n key (e.g. 'toast.saved')
+ * * @param {object} [vars] - placeholder values
+ * * @returns {string} localized string
+ */
 export function t(key, vars) {
   let s = dict[key] !== undefined ? dict[key] : STR.en[key];
   if (s === undefined) s = key;
@@ -2763,9 +2769,15 @@ export function t(key, vars) {
   return s;
 }
 
-// Walk the DOM once and translate every element carrying a data-i18n*
-// attribute. Safe to call on DOMContentLoaded or at module evaluation —
-// module scripts run after the document is parsed.
+/**
+ * Walk the DOM once and translate every element carrying a data-i18n*
+ * attribute. Safe to call on DOMContentLoaded or at module evaluation —
+ * module scripts run after the document is parsed.
+ * * Handles data-i18n (textContent), data-i18n-html (innerHTML, trusted
+ * * markup) and data-i18n-attr="attr:key;attr2:key2".
+ * * Side effect: mutates textContent/innerHTML/attributes of matched nodes.
+ * * @returns {void}
+ */
 export function applyStaticI18n() {
   document.querySelectorAll('[data-i18n]').forEach(el => {
     el.textContent = t(el.getAttribute('data-i18n'));

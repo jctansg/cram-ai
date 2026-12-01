@@ -20,6 +20,9 @@ const AI_REPLY_LANG='LANGUAGE: Always write your entire reply in '+AI_LANG_NAME+
 
 applyStaticI18n();
 
+// Module bootstrap: everything lives inside an IIFE so no internals leak
+// onto window. Boot order at the bottom restores state, paints the UI and
+// wires events.
 (function(){
 'use strict';
 
@@ -39,6 +42,12 @@ const MODES = {
   summary: { key:'summary' },
   terms:   { key:'terms' }
 };
+/**
+ * Localized lookup of a mode's UI field (label/sub/action/tag/title).
+ * * @param {string} mode - mode key ('quiz'|'cards'|'summary'|'terms')
+ * * @param {string} field - i18n field name
+ * * @returns {string}
+ */
 const modeField = (mode, field) => t('mode.' + MODES[mode].key + '.' + field);
 
 const DEPTHS = {
@@ -68,14 +77,45 @@ const S = {
 /* ------------------------------------------------------------------ *
  * Helpers
  * ------------------------------------------------------------------ */
+/**
+ * querySelector shortcut scoped to a root element (default document).
+ * * @param {string} sel - CSS selector
+ * * @param {Element} [root] - scope element
+ * * @returns {Element|null}
+ */
 const $ = (sel, root) => (root || document).querySelector(sel);
+/**
+ * querySelectorAll shortcut returning an array.
+ * * @param {string} sel - CSS selector
+ * * @param {Element} [root] - scope element
+ * * @returns {Element[]}
+ */
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+/**
+ * HTML-escape a value for safe interpolation into markup.
+ * * @param {*} s - value to escape (null/undefined become empty string)
+ * * @returns {string} escaped HTML-safe string
+ */
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => (
   { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]
 ));
+/**
+ * Short random id for file records and DOM keys.
+ * * @returns {string}
+ */
 const uid = () => Math.random().toString(36).slice(2, 7) + Date.now().toString(36).slice(-4);
+/**
+ * Localized plural form of a count word ('PDF', 'page', 'card', …).
+ * * @param {number} n - count
+ * * @param {string} word - base word, lowercased for the i18n key
+ * * @returns {string} e.g. '3 PDFs'
+ */
 const plural = (n, word) => t('count.' + String(word).toLowerCase() + (n === 1 ? 'One' : 'Many'), { n: n });
 
+/**
+ * Persist settings (endpoint config, theme, mode, depth) to localStorage.
+ * * Side effect: writes LS_KEY; silently ignores quota/blocked-storage errors.
+ */
 function save(){
   try {
     localStorage.setItem(LS_KEY, JSON.stringify({
@@ -84,6 +124,11 @@ function save(){
   } catch(e) { /* storage full or blocked — carry on */ }
 }
 
+/**
+ * Restore settings from localStorage into S.
+ * * Unknown/corrupt values are ignored; mode and depth are validated
+ * * against MODES/DEPTHS so stale shapes never break the UI.
+ */
 function load(){
   let d = null;
   try { d = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch(e) { d = null; }
@@ -95,6 +140,12 @@ function load(){
 }
 
 let toastTimer = 0;
+/**
+ * Show a transient toast message; a new toast replaces the previous one
+ * * and auto-dismisses after ~3.4s.
+ * * @param {string} msg - message text
+ * * Side effect: appends a .toast element to document.body.
+ */
 function toast(msg){
   const old = $('.toast');
   if(old) old.remove();
@@ -107,8 +158,18 @@ function toast(msg){
   toastTimer = setTimeout(() => el.remove(), 3400);
 }
 
+/**
+ * Whether both an endpoint URL and a model id are configured.
+ * * @returns {boolean}
+ */
 function aiReady(){ return !!(S.cfg.baseUrl && S.cfg.model); }
 
+/**
+ * Refresh the status pill and header buttons to reflect endpoint config:
+ * * shows model name or missing-endpoint/model label, keyed indicator, and
+ * * toggles settings/connect button visibility.
+ * * Side effect: mutates DOM (#statusPill, #statusText, #settingsBtn, #connectBtn).
+ */
 function paintStatus(){
   const pill = $('#statusPill');
   const keyed = !!(S.cfg.apiKey || '').trim();
@@ -125,8 +186,12 @@ function paintStatus(){
 /* ------------------------------------------------------------------ *
  * Endpoint helpers
  * ------------------------------------------------------------------ */
-// Accepts a bare host, host + /vN, or a full /chat/completions URL and
-// normalizes to the OpenAI chat-completions endpoint.
+/**
+ * Normalize a user-pasted base URL into a .../chat/completions endpoint.
+ * * Accepts a bare host, host+/vN, or a full .../chat/completions URL.
+ * * @param {string} raw - configured baseUrl
+ * * @returns {string} absolute completions URL, or '' for empty input
+ */
 function resolveEndpoint(raw){
   let u = String(raw || '').trim().replace(/\s+/g, '');
   if(!u) return '';
@@ -135,6 +200,11 @@ function resolveEndpoint(raw){
   if(/\/v\d+[a-z0-9]*$/i.test(u)) return u + '/chat/completions';
   return u + '/v1/chat/completions';
 }
+/**
+ * Build request headers: JSON content type plus Bearer auth when a key is set.
+ * * @param {object} cfg - settings record
+ * * @returns {object} headers map
+ */
 function authHeaders(cfg){
   const h = { 'Content-Type':'application/json' };
   if(cfg.apiKey && cfg.apiKey.trim()) h.Authorization = 'Bearer ' + cfg.apiKey.trim();
@@ -142,6 +212,11 @@ function authHeaders(cfg){
 }
 // TypeError from fetch almost always means DNS/CORS/offline — surface a
 // friendlier message than the raw "Failed to fetch".
+/**
+ * Map an error to a user-facing message.
+ * * @param {*} err - thrown error
+ * * @returns {string} localized message
+ */
 function describeFetchError(err){
   if(err && err.name === 'AbortError') return t('err.cancelled');
   if(err && err.status) return err.message;
@@ -151,6 +226,14 @@ function describeFetchError(err){
   return (err && err.message) || t('err.generic');
 }
 
+/**
+ * POST a chat completion to the configured OpenAI-compatible endpoint.
+ * * @param {Array} messages - OpenAI-style message list
+ * * @param {object} [opts] - {cfg, maxTokens, signal}
+ * * @returns {Promise<string>} assistant message content
+ * * @throws {Error} localized errors for missing endpoint/model, HTTP failure,
+ * *   non-JSON response, or empty reply; AbortError on cancellation.
+ */
 async function chat(messages, opts){
   opts = opts || {};
   const cfg = opts.cfg || S.cfg;
@@ -213,6 +296,14 @@ let pdfWorkerReady = false;
 /* Cross-origin worker scripts are blocked, so fetch the worker once and hand
    pdf.js a blob URL. If that fails, leave the CDN URL in place and let pdf.js
    fall back to its main-thread reader. */
+/**
+ * Point pdf.js at a worker script it can load cross-origin.
+ * * Fetches the CDN worker once and rewrites workerSrc to a blob URL;
+ * * on failure leaves the CDN URL so pdf.js falls back to its fake worker.
+ * * Side effect: sets pdfWorkerReady; mutates lib.GlobalWorkerOptions.
+ * * @param {object} lib - pdfjsLib namespace
+ * * @returns {Promise<void>}
+ */
 async function ensurePdfWorker(lib){
   const workerUrl = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
   try {
@@ -225,6 +316,11 @@ async function ensurePdfWorker(lib){
   pdfWorkerReady = true;
 }
 
+/**
+ * Load pdf.js, trying cdnjs then jsdelivr, and memoize the result.
+ * * @returns {Promise<object>} pdfjsLib namespace
+ * * @throws {Error} 'err.pdfLib' when no CDN script loads
+ */
 async function loadPdfLib(){
   if(window.pdfjsLib){
     if(!pdfWorkerReady) await ensurePdfWorker(window.pdfjsLib);
@@ -237,6 +333,10 @@ async function loadPdfLib(){
         'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js'
       ];
       let i = 0;
+      /**
+       * Try the next CDN script source; reject once both have failed.
+       * * @returns {void}
+       */
       const next = () => {
         if(i >= sources.length){
           reject(new Error(t('err.pdfLib')));
@@ -262,6 +362,11 @@ async function loadPdfLib(){
 // PDF text comes out as positioned glyph runs, not lines — cleanText
 // rejoins hyphenated line-breaks, collapses runs of spaces and trims
 // blank-line noise before the text goes into a prompt.
+/**
+ * Normalize pdf.js glyph-run output into clean prompt-ready text.
+ * * @param {string} raw - raw text extraction
+ * * @returns {string} cleaned text
+ */
 function cleanText(raw){
   return String(raw || '')
     .replace(/\r/g, '')
@@ -273,6 +378,15 @@ function cleanText(raw){
     .trim();
 }
 
+/**
+ * Extract text from a PDF file, page by page, updating progress on rec.
+ * * @param {File} file - the PDF file
+ * * @param {object} rec - file record mutated in place (pages/progress/chars/text/…)
+ * * @returns {Promise<void>} resolves when text is extracted
+ * * @throws {Error} 'err.pdfOpen' for damaged/locked PDFs, 'err.pdfScan'
+ * *   when fewer than 120 chars of selectable text are found
+ * * Side effect: calls paintFile() each page; sets rec.status='ready'.
+ */
 async function extractPdf(file, rec){
   const lib = await loadPdfLib();
   const buf = await file.arrayBuffer();
@@ -322,12 +436,22 @@ async function extractPdf(file, rec){
   rec.progress = 100;
 }
 
+/**
+ * Human-readable file size label.
+ * * @param {number} n - bytes
+ * * @returns {string} e.g. '512 KB' / '2.4 MB'
+ */
 function formatBytes(n){
   if(!n) return '0 KB';
   if(n < 1024 * 1024) return Math.max(1, Math.round(n / 1024)) + ' KB';
   return (n / (1024 * 1024)).toFixed(1) + ' MB';
 }
 
+/**
+ * One-line status/metadata text for a file row, by rec.status.
+ * * @param {object} rec - file record (status, pages, progress, words, error)
+ * * @returns {string} localized meta line
+ */
 function fileMeta(rec){
   if(rec.status === 'reading'){
     if(rec.pages) return t('file.reading', { p: Math.max(1, Math.round(rec.progress / 100 * Math.min(rec.pages, MAX_PAGES))), total: Math.min(rec.pages, MAX_PAGES) });
@@ -340,6 +464,10 @@ function fileMeta(rec){
     : t('file.meta', { pages: plural(rec.pages, 'page'), kw: kw });
 }
 
+/**
+ * Re-render the whole file list from S.files.
+ * * Side effect: replaces #fileList innerHTML; calls paintDocCount().
+ */
 function renderFiles(){
   const list = $('#fileList');
   list.innerHTML = S.files.map(rec => `
@@ -355,6 +483,12 @@ function renderFiles(){
   paintDocCount();
 }
 
+/**
+ * Update one file row's meta text and progress bar in place.
+ * * Re-renders the full list only if the row is not yet in the DOM.
+ * * @param {object} rec - file record
+ * * Side effect: mutates DOM for the row matching rec.id.
+ */
 function paintFile(rec){
   const row = document.querySelector('.file[data-file="' + rec.id + '"] .fMeta');
   if(row){ row.textContent = fileMeta(rec); }
@@ -363,6 +497,10 @@ function paintFile(rec){
   if(!row) renderFiles();
 }
 
+/**
+ * Refresh the document summary line (counts of ready PDFs/pages/words).
+ * * Side effect: writes #docCount textContent.
+ */
 function paintDocCount(){
   const ready = S.files.filter(f => f.status === 'ready');
   const pages = ready.reduce((n, f) => n + f.pages, 0);
@@ -372,6 +510,12 @@ function paintDocCount(){
     : (S.files.length ? t('docs.reading') : t('docs.none'));
 }
 
+/**
+ * Enable/disable the start button based on file state.
+ * * Disabled while any file is still reading or none are ready; label
+ * * switches between 'begin', 'reading', and the current mode's action.
+ * * Side effect: mutates #startBtn.
+ */
 function paintStart(){
   const ready = S.files.filter(f => f.status === 'ready').length;
   const reading = S.files.some(f => f.status === 'reading');
@@ -380,6 +524,14 @@ function paintStart(){
   btn.textContent = reading ? t('start.reading') : (ready ? modeField(S.mode, 'action') + ' →' : t('start.begin'));
 }
 
+/**
+ * Add picked/dropped files to S.files and extract their text sequentially.
+ * * Filters to PDFs, skips exact-name+size duplicates still in flight,
+ * * and marks each record ready or error. Progress is painted per file.
+ * * @param {FileList|File[]} fileList - files to add
+ * * @returns {Promise<void>} resolves when all queued files finish
+ * * Side effect: mutates S.files, #fileList, #setupStatus, #startBtn.
+ */
 async function addFiles(fileList){
   const picked = Array.from(fileList || []).filter(f => f && (/\.pdf$/i.test(f.name) || f.type === 'application/pdf'));
   if(!picked.length){ toast(t('toast.choosePdf')); return; }
@@ -414,10 +566,20 @@ async function addFiles(fileList){
 /* ------------------------------------------------------------------ *
  * Prompting
  * ------------------------------------------------------------------ */
+/**
+ * File records whose extraction finished successfully.
+ * * @returns {object[]} ready file records
+ */
 function readyFiles(){ return S.files.filter(f => f.status === 'ready'); }
 
 // Split PROMPT_BUDGET evenly across files; oversized docs keep 72% head +
 // 24% tail so conclusions/references survive the middle cut.
+/**
+ * Assemble the source-text corpus sent to the model within PROMPT_BUDGET.
+ * * Budget is split evenly across ready files; oversized docs keep ~72% head
+ * * + ~24% tail so conclusions and references survive the middle cut.
+ * * @returns {string} concatenated '=== FILE: …' sections
+ */
 function buildCorpus(){
   const files = readyFiles();
   const per = Math.max(3200, Math.floor(PROMPT_BUDGET / Math.max(1, files.length)));
@@ -435,6 +597,15 @@ function buildCorpus(){
   }).join('\n\n');
 }
 
+/**
+ * Build the system+user chat messages for the current mode.
+ * * The system prompt enforces the Cram persona, source-fidelity rules and
+ * * the UI-language reply directive; the task block is mode-specific and
+ * * specifies the expected JSON/Markdown shape.
+ * * @param {string} mode - 'quiz'|'cards'|'summary'|'terms'
+ * * @param {string} corpus - text from buildCorpus()
+ * * @returns {Array} OpenAI-style messages for chat()
+ */
 function buildPrompt(mode, corpus){
   const d = DEPTHS[S.depth] || DEPTHS.standard;
   const files = readyFiles();
@@ -527,6 +698,11 @@ function buildPrompt(mode, corpus){
   ];
 }
 
+/**
+ * max_tokens budget per mode — tuned so answers fit without runaway cost.
+ * * @param {string} mode - mode key
+ * * @returns {number}
+ */
 function tokensFor(mode){
   if(mode === 'quiz') return 3600;
   if(mode === 'cards') return 2600;
@@ -539,6 +715,14 @@ function tokensFor(mode){
  * ------------------------------------------------------------------ */
 // Models wrap JSON in prose or ``` fences despite instructions — find the
 // outermost {…} or […] span, then retry once after removing trailing commas.
+/**
+ * Extract the outermost JSON object/array from a model reply.
+ * * Strips BOM and markdown fences, slices to the first '{'/'[' … last '}'/']',
+ * * then retries once after removing trailing commas.
+ * * @param {string} raw - raw model output
+ * * @returns {*} parsed JSON value
+ * * @throws {Error} 'err.noJsonInReply' / 'err.badJsonInReply'
+ */
 function extractJSON(raw){
   let t = String(raw || '').replace(/^\uFEFF/, '').trim();
   t = t.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
@@ -565,6 +749,14 @@ function extractJSON(raw){
 
 // Answer fields arrive as 0-based index, 1-based number, letter, or the
 // option text itself — normalize all four to a 0-based index.
+/**
+ * Normalize a model's answer field to a 0-based option index.
+ * * Accepts numbers (0- or 1-based), letters A–D, numeric strings, or the
+ * * option text itself.
+ * * @param {*} value - raw answer field
+ * * @param {string[]} options - the question's options
+ * * @returns {number} 0-based index, or -1 when unresolvable
+ */
 function resolveAnswer(value, options){
   if(typeof value === 'number' && isFinite(value)){
     const n = Math.floor(value);
@@ -587,6 +779,14 @@ function resolveAnswer(value, options){
 // Tolerant normalizer: accepts several field-name aliases, enforces the
 // 4-option/answer-in-range contract, and silently drops malformed items
 // so one bad question doesn't sink the whole set.
+/**
+ * Normalize raw quiz JSON into clean question objects.
+ * * Accepts field aliases (q/question/prompt, options/choices/answers, …),
+ * * strips option letter prefixes, drops malformed items, caps at 20.
+ * * @param {*} data - parsed model JSON (object with questions/items, or array)
+ * * @returns {Array} {question, options[], answer, explanation}[]
+ * * @throws {Error} 'err.noQuestions' / 'err.fewQuestions' (<3 usable)
+ */
 function normalizeQuiz(data){
   const arr = Array.isArray(data) ? data : (data && (data.questions || data.items));
   if(!Array.isArray(arr)) throw new Error(t('err.noQuestions'));
@@ -622,6 +822,14 @@ function normalizeQuiz(data){
   return out.slice(0, 20);
 }
 
+/**
+ * Normalize raw flashcard JSON into {front, back} objects.
+ * * Accepts field aliases, enforces length limits, de-duplicates fronts
+ * * (case-insensitive), caps at 30.
+ * * @param {*} data - parsed model JSON (object with cards/flashcards/items, or array)
+ * * @returns {Array} {front, back}[]
+ * * @throws {Error} 'err.noCards' / 'err.fewCards' (<4 usable)
+ */
 function normalizeCards(data){
   const arr = Array.isArray(data) ? data : (data && (data.cards || data.flashcards || data.items));
   if(!Array.isArray(arr)) throw new Error(t('err.noCards'));
@@ -644,6 +852,14 @@ function normalizeCards(data){
   return out.slice(0, 30);
 }
 
+/**
+ * Normalize raw glossary JSON into {term, definition} objects.
+ * * Accepts object entries or [term, definition] pairs, enforces length
+ * * limits, de-duplicates terms (case-insensitive), caps at 24.
+ * * @param {*} data - parsed model JSON (object with terms/items/glossary, or array)
+ * * @returns {Array} {term, definition}[]
+ * * @throws {Error} 'err.noTerms' / 'err.fewTerms' (<3 usable)
+ */
 function normalizeTerms(data){
   const arr = Array.isArray(data) ? data : (data && (data.terms || data.items || data.glossary));
   if(!Array.isArray(arr)) throw new Error(t('err.noTerms'));
@@ -673,6 +889,11 @@ function normalizeTerms(data){
   return out.slice(0, 24);
 }
 
+/**
+ * Strip a leading/trailing markdown code fence from model output.
+ * * @param {string} raw - raw model output
+ * * @returns {string} unfenced, trimmed text
+ */
 function stripFences(raw){
   return String(raw || '')
     .replace(/^\s*```(?:markdown|md)?\s*/i, '')
@@ -680,6 +901,15 @@ function stripFences(raw){
     .trim();
 }
 
+/**
+ * Parse a model reply into the shape S.set expects for the given mode.
+ * * 'summary' returns Markdown text (fences stripped, title lifted from a
+ * * leading '# ' heading); other modes go through extractJSON + normalizers.
+ * * @param {string} mode - mode key
+ * * @param {string} raw - raw model output
+ * * @returns {object} {items} for quiz/cards/terms, {markdown,title} for summary
+ * * @throws {Error} parse/normalization errors (localized via t())
+ */
 function parseForMode(mode, raw){
   if(mode === 'summary'){
     let md = stripFences(raw);
@@ -701,7 +931,20 @@ function parseForMode(mode, raw){
 /* ------------------------------------------------------------------ *
  * Markdown (small, safe subset)
  * ------------------------------------------------------------------ */
+/**
+ * Render a small, safe Markdown subset to HTML.
+ * * Supports headings (#–####), unordered/ordered lists, paragraphs, and
+ * * inline `code`, **bold**, *italic*. Everything is esc()'d first, so
+ * * model output cannot inject markup.
+ * * @param {string} md - Markdown source (summary notes)
+ * * @returns {string} HTML string
+ */
 function mdToHtml(md){
+  /**
+   * Escape then apply inline formatting to one line of text.
+   * * @param {string} s - raw text
+   * * @returns {string} HTML with code/strong/em tags
+   */
   const inline = (s) => esc(s)
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
@@ -710,6 +953,10 @@ function mdToHtml(md){
   const lines = String(md || '').replace(/\r/g, '').split('\n');
   let html = '';
   let list = null;
+  /**
+   * Close the currently open list tag, if any.
+   * * @returns {void}
+   */
   const closeList = () => { if(list){ html += '</' + list + '>'; list = null; } };
 
   lines.forEach(raw => {
@@ -743,6 +990,11 @@ function mdToHtml(md){
 /* ------------------------------------------------------------------ *
  * Views
  * ------------------------------------------------------------------ */
+/**
+ * Show the setup/library view and hide the session view.
+ * * Side effect: toggles .hidden on #setupView/#sessionView/#foot,
+ * * removes 'studying' body class, smooth-scrolls to top.
+ */
 function showSetup(){
   $('#setupView').hidden = false;
   $('#sessionView').hidden = true;
@@ -751,6 +1003,12 @@ function showSetup(){
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
+/**
+ * Show one of the session panels (busy/error/quiz/cards/summary/terms)
+ * * and the shared session chrome (doc chips, tag, footer hidden).
+ * * @param {string} name - panel key in the panels map
+ * * Side effect: mutates several DOM nodes; adds 'studying' body class.
+ */
 function showSessionPanel(name){
   const panels = { busy:'busyPanel', error:'errorPanel', quiz:'quizPanel', cards:'cardsPanel', summary:'summaryPanel', terms:'termsPanel' };
   Object.keys(panels).forEach(key => {
@@ -766,6 +1024,10 @@ function showSessionPanel(name){
   window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
+/**
+ * Sync mode radio buttons with S.mode and refresh hint + start button.
+ * * Side effect: mutates #modes buttons, #modeHint, #startBtn.
+ */
 function paintModes(){
   $$('#modes .mode').forEach(btn => {
     const on = btn.dataset.mode === S.mode;
@@ -776,6 +1038,10 @@ function paintModes(){
   paintStart();
 }
 
+/**
+ * Sync session-size buttons with S.depth.
+ * * Side effect: mutates #depth buttons.
+ */
 function paintDepth(){
   $$('#depth button').forEach(btn => {
     const on = btn.dataset.depth === S.depth;
@@ -787,16 +1053,36 @@ function paintDepth(){
 /* ------------------------------------------------------------------ *
  * Generation
  * ------------------------------------------------------------------ */
+/**
+ * Set the busy panel's title and progress text.
+ * * @param {string} title - heading
+ * * @param {string} text - status line
+ * * Side effect: writes #busyTitle/#busyText.
+ */
 function paintBusy(title, text){
   $('#busyTitle').textContent = title;
   $('#busyText').textContent = text;
 }
 
+/**
+ * Show the error panel with a message.
+ * * @param {string} message - error text
+ * * Side effect: writes #errorText; shows the error panel.
+ */
 function paintError(message){
   $('#errorText').textContent = message;
   showSessionPanel('error');
 }
 
+/**
+ * Run a full generation pass for a mode: build corpus+prompt, call the model,
+ * * parse the reply (with one corrective retry on parse failure), store the
+ * * result in S.set/S.quiz/S.cards and render it.
+ * * Guards against re-entry via S.busy; supports AbortController cancellation.
+ * * @param {string} [mode] - defaults to S.mode
+ * * @returns {Promise<void>}
+ * * Side effect: mutates S.*, shows busy/error/study panels, saves settings.
+ */
 async function generate(mode){
   mode = mode || S.mode;
   if(S.busy) return;
@@ -880,6 +1166,10 @@ async function generate(mode){
   }
 }
 
+/**
+ * Render whichever study view matches S.set.mode.
+ * * Side effect: shows the session panel and delegates to the mode renderer.
+ */
 function renderStudy(){
   S.mode = S.set.mode;
   showSessionPanel(S.mode);
@@ -892,10 +1182,19 @@ function renderStudy(){
 /* ------------------------------------------------------------------ *
  * Quiz
  * ------------------------------------------------------------------ */
+/**
+ * Header line for the quiz view ('Practice questions · N questions').
+ * * @returns {string}
+ */
 function quizMetaLine(){
   return modeField('quiz', 'title') + ' · ' + plural(S.quiz.items.length, 'question');
 }
 
+/**
+ * Render the current quiz question (or results when done).
+ * * Wires option clicks to answerQuiz and the footer button to nextQuiz.
+ * * Side effect: replaces #quizBody innerHTML; attaches listeners.
+ */
 function renderQuiz(){
   const q = S.quiz;
   if(!q) return;
@@ -930,6 +1229,13 @@ function renderQuiz(){
   $('#nextQ').addEventListener('click', nextQuiz);
 }
 
+/**
+ * Record the user's pick for the current question and reveal feedback.
+ * * Marks correct/wrong options, updates score and the explanation box,
+ * * and enables the next-question button. Ignores repeat clicks.
+ * * @param {number} index - picked option index
+ * * Side effect: mutates S.quiz, #quizBody descendants.
+ */
 function answerQuiz(index){
   const q = S.quiz;
   if(!q || q.picked !== null) return;
@@ -961,6 +1267,11 @@ function answerQuiz(index){
   next.focus({ preventScroll: true });
 }
 
+/**
+ * Advance to the next quiz question, or show results after the last one.
+ * * No-op until the current question is answered.
+ * * Side effect: mutates S.quiz; re-renders quiz view.
+ */
 function nextQuiz(){
   const q = S.quiz;
   if(!q || q.picked === null) return;
@@ -974,6 +1285,11 @@ function nextQuiz(){
   renderQuiz();
 }
 
+/**
+ * Render the quiz score ring, verdict, action buttons and per-question review.
+ * * Wires retry (same items), new questions (regenerate) and library buttons.
+ * * Side effect: replaces #quizBody innerHTML; attaches listeners.
+ */
 function renderQuizResults(){
   const q = S.quiz;
   const total = q.items.length;
@@ -1023,6 +1339,11 @@ function renderQuizResults(){
 /* ------------------------------------------------------------------ *
  * Flashcards
  * ------------------------------------------------------------------ */
+/**
+ * Render the current flashcard (or results when the deck is done).
+ * * Wires card flip, prev/next navigation and the again/known buttons.
+ * * Side effect: replaces #cardsBody innerHTML; attaches listeners.
+ */
 function renderCards(){
   const c = S.cards;
   if(!c) return;
@@ -1072,6 +1393,13 @@ function renderCards(){
   $('#fcAgain').addEventListener('click', () => markCard(false));
 }
 
+/**
+ * Record the user's verdict on the current card and advance.
+ * * Keeps known/again index lists free of duplicates, then moves to the
+ * * next card or finishes the deck on the last one.
+ * * @param {boolean} known - true = 'I know this', false = 'Again'
+ * * Side effect: mutates S.cards; re-renders cards view.
+ */
 function markCard(known){
   const c = S.cards;
   if(!c) return;
@@ -1090,6 +1418,11 @@ function markCard(known){
   renderCards();
 }
 
+/**
+ * Render the deck-complete screen: score ring, missed-card review list,
+ * * and buttons to shuffle-and-repeat or return to the library.
+ * * Side effect: replaces #cardsBody innerHTML; attaches listeners.
+ */
 function renderCardsResults(){
   const c = S.cards;
   const total = c.items.length;
@@ -1121,6 +1454,11 @@ function renderCardsResults(){
   $('#cardsHome').addEventListener('click', showSetup);
 }
 
+/**
+ * Fisher–Yates in-place shuffle.
+ * * @param {Array} arr - array to shuffle (mutated)
+ * * @returns {Array} the same array, shuffled
+ */
 function shuffle(arr){
   for(let i = arr.length - 1; i > 0; i--){
     const j = Math.floor(Math.random() * (i + 1));
@@ -1132,11 +1470,19 @@ function shuffle(arr){
 /* ------------------------------------------------------------------ *
  * Summary + terms
  * ------------------------------------------------------------------ */
+/**
+ * Source-doc summary line for the study header ('N PDFs · N pages · model').
+ * * @returns {string}
+ */
 function metaLine(){
   const set = S.set;
   return plural(set.docs.length, 'PDF') + ' · ' + plural(set.pages, 'page') + ' · ' + set.model;
 }
 
+/**
+ * Render the summary/notes view: title, doc meta, Markdown → HTML body.
+ * * Side effect: writes #summaryTitle/#summaryMeta/#summaryBody.
+ */
 function renderSummary(){
   const set = S.set;
   $('#summaryTitle').textContent = set.title || t('mode.summary.title');
@@ -1144,6 +1490,10 @@ function renderSummary(){
   $('#summaryBody').innerHTML = mdToHtml(set.markdown);
 }
 
+/**
+ * Render the key-terms glossary view as numbered term/definition cards.
+ * * Side effect: writes #termsMeta/#termsBody.
+ */
 function renderTerms(){
   const set = S.set;
   $('#termsMeta').textContent = t('terms.meta', { terms: plural(set.items.length, 'term'), meta: metaLine() });
@@ -1154,6 +1504,11 @@ function renderTerms(){
     </div>`).join('');
 }
 
+/**
+ * Copy the generated notes Markdown to the clipboard.
+ * * Shows a success/failure toast; no-op when there are no notes.
+ * * @returns {Promise<void>}
+ */
 async function copyNotes(){
   const text = (S.set && S.set.markdown) || '';
   if(!text) return;
@@ -1168,6 +1523,12 @@ async function copyNotes(){
 /* ------------------------------------------------------------------ *
  * Settings
  * ------------------------------------------------------------------ */
+/**
+ * Populate and show the AI settings sheet.
+ * * Fills the form from S.cfg, hides the model chips, clears the test
+ * * result, previews the resolved endpoint and focuses the URL field.
+ * * Side effect: mutates #settingsSheet and related form fields.
+ */
 function openSettings(){
   $('#cfgUrl').value = S.cfg.baseUrl || '';
   $('#cfgKey').value = S.cfg.apiKey || '';
@@ -1184,15 +1545,28 @@ function openSettings(){
   setTimeout(() => $('#cfgUrl').focus(), 60);
 }
 
+/**
+ * Hide the AI settings sheet.
+ * * Side effect: sets #settingsSheet.hidden.
+ */
 function closeSettings(){
   $('#settingsSheet').hidden = true;
 }
 
+/**
+ * Preview the resolved chat-completions URL under the URL input.
+ * * Side effect: writes #cfgResolved.
+ */
 function updateResolved(){
   const raw = $('#cfgUrl').value.trim();
   $('#cfgResolved').textContent = raw ? resolveEndpoint(raw) : '—';
 }
 
+/**
+ * Read the settings form into a cfg object.
+ * * Prepends https:// to bare hostnames and strips trailing slashes.
+ * * @returns {object} {baseUrl, apiKey, model, temperature}
+ */
 function readSettingsForm(){
   let url = $('#cfgUrl').value.trim();
   // Bare hostnames get https:// so users can paste "host/v1" directly.
@@ -1205,12 +1579,23 @@ function readSettingsForm(){
   };
 }
 
+/**
+ * Show the connection-test result line.
+ * * @param {string} msg - message text
+ * * @param {string} [kind] - 'ok' | 'bad' for styling
+ * * Side effect: writes #testResult.
+ */
 function setTest(msg, kind){
   const el = $('#testResult');
   el.textContent = msg;
   el.className = 'testResult' + (kind ? ' ' + kind : '');
 }
 
+/**
+ * Ping the configured endpoint with a one-word 'ready' prompt.
+ * * Reports success with the reply snippet or a localized error.
+ * * Side effect: writes #testResult via setTest.
+ */
 async function testConnection(){
   const cfg = readSettingsForm();
   if(!cfg.baseUrl || !cfg.model){ setTest(t('settings.testNeedBoth'), 'bad'); return; }
@@ -1223,6 +1608,11 @@ async function testConnection(){
   }
 }
 
+/**
+ * Query the endpoint's /models list and render clickable model chips.
+ * * Derives the models URL from resolveEndpoint, tolerates data[] or models[].
+ * * Side effect: populates #modelChips; writes #testResult via setTest.
+ */
 async function fetchModels(){
   const cfg = readSettingsForm();
   if(!cfg.baseUrl){ setTest(t('settings.needUrl'), 'bad'); return; }
@@ -1252,6 +1642,11 @@ async function fetchModels(){
 /* ------------------------------------------------------------------ *
  * Theme
  * ------------------------------------------------------------------ */
+/**
+ * Apply S.theme to the document: data-theme attribute, theme-color meta,
+ * * and the theme toggle's label/title.
+ * * Side effect: mutates <html>, #themeColor, #themeBtn.
+ */
 function applyTheme(){
   const dark = S.theme === 'dark';
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
@@ -1264,6 +1659,12 @@ function applyTheme(){
 /* ------------------------------------------------------------------ *
  * Wiring
  * ------------------------------------------------------------------ */
+/**
+ * Attach all event listeners: nav/settings/theme, mode/depth pickers,
+ * * file drop zone, generation controls, language dropdown, share and the
+ * * contact dialog.
+ * * Side effect: registers listeners on many DOM nodes; runs once at boot.
+ */
 function wire(){
   $('#brandHome').addEventListener('click', () => {
     if(S.busy && S.abort) S.abort.abort();
@@ -1415,6 +1816,11 @@ function wire(){
     const langFull = langBtn.querySelector('.lang-full');
     const langCode = langBtn.querySelector('.lang-code');
     const curFile = location.pathname.split('/').pop() || 'index.html';
+    /**
+     * Highlight the menu item matching the current page and mirror its
+     * full name/short code onto the button face.
+     * * Side effect: sets aria-selected on items; writes .lang-full/.lang-code.
+     */
     const markLang = () => {
       langItems.forEach(li => {
         const on = li.dataset.value === curFile;
@@ -1422,6 +1828,10 @@ function wire(){
         if (on) { langFull.textContent = li.dataset.full; langCode.textContent = li.dataset.code; }
       });
     };
+    /**
+     * Collapse the language menu and reset the button's aria-expanded.
+     * * Side effect: toggles .lang-menu hidden and aria-expanded.
+     */
     const closeLang = () => { langMenu.hidden = true; langBtn.setAttribute('aria-expanded', 'false'); };
     markLang();
     langBtn.addEventListener('click', e => {
@@ -1436,6 +1846,11 @@ function wire(){
   }
 
   /* ---------- Share ---------- */
+  /**
+   * Share the current page via the Web Share API, falling back to copying
+   * the URL to the clipboard with a toast.
+   * * @returns {Promise<void>}
+   */
   async function sharePage(){
     const data = { title: document.title, url: location.href };
     try {
@@ -1457,6 +1872,10 @@ function wire(){
   const contactStatus = document.getElementById('contactStatus');
   const cfSend = document.getElementById('cfSend');
 
+  /**
+   * Hide the contact dialog.
+   * * Side effect: sets #contactSheet.hidden.
+   */
   function closeContact(){ if (contactSheet) contactSheet.hidden = true; }
   document.querySelectorAll('[data-contact-open]').forEach(btn => btn.addEventListener('click', () => {
     if (!contactSheet) return;
@@ -1471,6 +1890,12 @@ function wire(){
   if (contactForm) contactForm.addEventListener('submit', async ev => {
     ev.preventDefault();
     if (cfSend.disabled) return;
+    /**
+     * Show a validation/success/error line in the contact dialog.
+     * * @param {string} msg - status text
+     * * @param {boolean} ok - true for success styling
+     * * Side effect: writes #contactStatus.
+     */
     const status = (msg, ok) => {
       contactStatus.hidden = false;
       contactStatus.textContent = msg;
