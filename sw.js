@@ -71,7 +71,7 @@ self.addEventListener('fetch', event => {
           caches.open(CACHE).then(cache => cache.put(request, copy));
         }
         return res;
-      }).catch(() => caches.match(request))
+      }).catch(() => caches.match(request).then(hit => hit || Response.error()))
     );
   }
 });
